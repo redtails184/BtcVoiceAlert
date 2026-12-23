@@ -17,10 +17,21 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
+
+    data class DebugSnapshot(
+        val service: String,
+        val socket: String,
+        val lastMessage: String,
+        val lastPrice: String,
+        val lastError: String,
+        val retry: String
+    )
 
     private var tts: TextToSpeech? = null
     private var isTtsReady = false
@@ -31,17 +42,33 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
     private var webSocket: WebSocket? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isRunning = false
+    private var serviceState = "Chưa chạy"
+    private var socketState = "Chưa kết nối"
+    private var lastMessageTime = "Chưa nhận"
+    private var lastMessagePrice = "—"
+    private var lastError = "Không có"
+    private var retryState = "—"
 
     companion object {
         const val CHANNEL_MONITOR = "btc_monitor_channel"
         const val CHANNEL_ALERT = "btc_alert_channel"
         const val NOTIF_ID_MONITOR = 1
-        // WebSocket Binance Futures USD-M (Last Price)
+        private const val RECONNECT_DELAY_MS = 5000L
         private const val BINANCE_FUTURES_LAST_PRICE_URL =
             "wss://fstream.binance.com/ws/btcusdt@miniTicker"
 
         var currentPriceText: String = "Đang kết nối..."
         var onPriceUpdated: ((String) -> Unit)? = null
+        @Volatile
+        var debugSnapshot = DebugSnapshot(
+            service = "Chưa chạy",
+            socket = "Chưa kết nối",
+            lastMessage = "Chưa nhận",
+            lastPrice = "—",
+            lastError = "Không có",
+            retry = "—"
+        )
+        var onDebugUpdated: ((DebugSnapshot) -> Unit)? = null
     }
 
     override fun onCreate() {
@@ -53,10 +80,12 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!isRunning) {
             isRunning = true
+            serviceState = "Đang chạy"
             startForeground(
                 NOTIF_ID_MONITOR,
                 buildMonitorNotification("Đang kết nối Binance Futures...")
             )
+            publishDebugStatus()
             connectWebSocket()
         }
         return START_STICKY
@@ -71,28 +100,77 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun connectWebSocket() {
+        if (!isRunning) return
+        socketState = "Đang kết nối"
+        retryState = "—"
+        publishDebugStatus()
+
         val request = Request.Builder()
             .url(BINANCE_FUTURES_LAST_PRICE_URL)
             .build()
 
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (!isRunning) return
+                socketState = "Đã kết nối; chờ dữ liệu"
+                lastError = "Không có"
+                publishDebugStatus()
+            }
+
             override fun onMessage(webSocket: WebSocket, text: String) {
                 try {
                     val json = JSONObject(text)
-                    // Field "c" là Last Price (giá khớp gần nhất) trên @miniTicker
                     val lastPrice = json.getString("c").toDouble()
+                    lastMessageTime = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+                    lastMessagePrice = String.format(Locale.US, "$%,.1f", lastPrice)
+                    socketState = "Đang nhận dữ liệu"
+                    lastError = "Không có"
+                    retryState = "—"
+                    publishDebugStatus()
                     handleNewPrice(lastPrice)
                 } catch (e: Exception) {
-                    e.printStackTrace()
+                    lastError = "Lỗi xử lý dữ liệu: ${e.message ?: e.javaClass.simpleName}"
+                    publishDebugStatus()
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (isRunning) {
-                    mainHandler.postDelayed({ connectWebSocket() }, 5000)
-                }
+                val responseInfo = response?.let { " (HTTP ${it.code})" } ?: ""
+                scheduleReconnect("${t.message ?: t.javaClass.simpleName}$responseInfo")
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                scheduleReconnect("WebSocket đóng ($code): ${reason.ifBlank { "không có lý do" }}")
             }
         })
+    }
+
+    private fun scheduleReconnect(error: String) {
+        if (!isRunning) return
+        socketState = "Mất kết nối"
+        lastError = error
+        retryState = "Thử lại sau 5 giây"
+        publishDebugStatus()
+        mainHandler.postDelayed({
+            if (isRunning) {
+                retryState = "Đang thử lại"
+                publishDebugStatus()
+                connectWebSocket()
+            }
+        }, RECONNECT_DELAY_MS)
+    }
+
+    private fun publishDebugStatus() {
+        val snapshot = DebugSnapshot(
+            service = serviceState,
+            socket = socketState,
+            lastMessage = lastMessageTime,
+            lastPrice = lastMessagePrice,
+            lastError = lastError,
+            retry = retryState
+        )
+        debugSnapshot = snapshot
+        mainHandler.post { onDebugUpdated?.invoke(snapshot) }
     }
 
     private fun handleNewPrice(price: Double) {
@@ -158,6 +236,19 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
     override fun onDestroy() {
         isRunning = false
         webSocket?.close(1000, "Service stopped")
+        serviceState = "Đã dừng"
+        socketState = "Đã ngắt"
+        retryState = "—"
+        val stoppedSnapshot = DebugSnapshot(
+            service = serviceState,
+            socket = socketState,
+            lastMessage = lastMessageTime,
+            lastPrice = lastMessagePrice,
+            lastError = lastError,
+            retry = retryState
+        )
+        debugSnapshot = stoppedSnapshot
+        onDebugUpdated?.invoke(stoppedSnapshot)
         mainHandler.removeCallbacksAndMessages(null)
         tts?.stop()
         tts?.shutdown()
