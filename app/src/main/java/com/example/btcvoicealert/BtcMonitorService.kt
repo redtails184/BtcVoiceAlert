@@ -81,8 +81,8 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
         const val CHANNEL_MONITOR = "btc_monitor_channel"
         const val NOTIF_ID_MONITOR = 1
         private const val RECONNECT_DELAY_MS = 5000L
-        private const val REST_POLL_INTERVAL_MS = 5000L
-        private const val WEBSOCKET_STALE_AFTER_MS = 7000L
+        private const val REST_POLL_INTERVAL_MS = 1000L
+        private const val WEBSOCKET_STALE_AFTER_MS = 3000L
         private const val BINANCE_FUTURES_LAST_PRICE_URL =
             "wss://fstream.binance.com/ws/btcusdt@miniTicker"
         private const val BINANCE_FUTURES_REST_PRICE_URL =
@@ -202,7 +202,7 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
                     restRequestInFlight = false
                     if (!isRunning) return@post
                     lastError = "REST Binance Futures: ${e.message ?: e.javaClass.simpleName}"
-                    retryState = "REST thử lại sau 5 giây"
+                    retryState = "REST thử lại sau 1 giây"
                     publishDebugStatus()
                 }
             }
@@ -223,7 +223,7 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
                         restRequestInFlight = false
                         if (!isRunning) return@post
                         lastError = "REST Binance Futures: ${e.message ?: e.javaClass.simpleName}"
-                        retryState = "REST thử lại sau 5 giây"
+                        retryState = "REST thử lại sau 1 giây"
                         publishDebugStatus()
                     }
                     return
@@ -248,7 +248,7 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
                         } else {
                             socketState = "WebSocket im lặng; REST đang cập nhật"
                         }
-                        retryState = "REST cập nhật mỗi 5 giây"
+                        retryState = "REST cập nhật mỗi 1 giây"
                         publishDebugStatus()
                         handleNewPrice(price)
                     }

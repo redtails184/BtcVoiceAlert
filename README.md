@@ -1,6 +1,6 @@
 # BTC Voice Alert
 
-Ứng dụng Android theo dõi BTCUSDT Perpetual trên Binance Futures USD-M. WebSocket `@miniTicker` được ưu tiên; nếu stream không có dữ liệu hoặc bị gián đoạn, app tự động lấy Last Price qua Binance Futures REST API mỗi 5 giây.
+Ứng dụng Android theo dõi BTCUSDT Perpetual trên Binance Futures USD-M. WebSocket `@miniTicker` được ưu tiên; nếu stream không có dữ liệu hoặc bị gián đoạn quá 3 giây, app lấy Last Price qua Binance Futures REST API mỗi giây.
 
 ## Tải APK
 
