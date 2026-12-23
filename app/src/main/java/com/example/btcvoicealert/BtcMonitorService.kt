@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import androidx.core.app.NotificationCompat
 import okhttp3.Call
 import okhttp3.Callback
@@ -21,6 +22,7 @@ import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.io.IOException
 import java.text.SimpleDateFormat
+import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -34,11 +36,22 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
         val lastMessage: String,
         val lastPrice: String,
         val lastError: String,
-        val retry: String
+        val retry: String,
+        val voice: String
     )
+
+    private data class PendingSpeech(val milestone: Int, val retries: Int = 0)
 
     private var tts: TextToSpeech? = null
     private var isTtsReady = false
+    private var ttsInitAttempts = 0
+    private val speechQueue = ArrayDeque<PendingSpeech>()
+    private var currentSpeech: PendingSpeech? = null
+    private var currentUtteranceId: String? = null
+    private var speechStarted = false
+    private var speechSequence = 0L
+    private var speechTimeout: Runnable? = null
+    private var voiceState = "Đang khởi tạo bộ đọc"
     private val alertEngine = PriceAlertEngine()
     private val client = OkHttpClient.Builder()
         .pingInterval(15, TimeUnit.SECONDS)
@@ -83,6 +96,9 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
         private const val RECONNECT_DELAY_MS = 5000L
         private const val REST_POLL_INTERVAL_MS = 1000L
         private const val WEBSOCKET_STALE_AFTER_MS = 3000L
+        private const val SPEECH_START_TIMEOUT_MS = 10000L
+        private const val SPEECH_RETRY_DELAY_MS = 1000L
+        private const val MAX_SPEECH_RETRIES = 1
         private const val BINANCE_FUTURES_LAST_PRICE_URL =
             "wss://fstream.binance.com/ws/btcusdt@miniTicker"
         private const val BINANCE_FUTURES_REST_PRICE_URL =
@@ -98,7 +114,8 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
             lastMessage = "Chưa nhận",
             lastPrice = "—",
             lastError = "Không có",
-            retry = "—"
+            retry = "—",
+            voice = "Chưa khởi tạo"
         )
         var onDebugUpdated: ((DebugSnapshot) -> Unit)? = null
     }
@@ -106,6 +123,13 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
+        initializeTts()
+    }
+
+    private fun initializeTts() {
+        ttsInitAttempts++
+        voiceState = "Đang khởi tạo bộ đọc ($ttsInitAttempts/2)"
+        publishDebugStatus()
         tts = TextToSpeech(this, this)
     }
 
@@ -126,10 +150,143 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
-            val result = tts?.setLanguage(Locale("vi", "VN"))
-            isTtsReady = result != TextToSpeech.LANG_MISSING_DATA &&
-                    result != TextToSpeech.LANG_NOT_SUPPORTED
+            val languageResult = tts?.setLanguage(Locale("vi", "VN"))
+            isTtsReady = languageResult != null &&
+                    languageResult != TextToSpeech.LANG_MISSING_DATA &&
+                    languageResult != TextToSpeech.LANG_NOT_SUPPORTED
+            if (isTtsReady) {
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                        mainHandler.post {
+                            if (utteranceId != currentUtteranceId) return@post
+                            speechStarted = true
+                            speechTimeout?.let(mainHandler::removeCallbacks)
+                            speechTimeout = null
+                            voiceState = "Đang đọc mốc ${currentSpeech?.milestone}"
+                            publishDebugStatus()
+                        }
+                    }
+
+                    override fun onDone(utteranceId: String?) {
+                        mainHandler.post {
+                            if (utteranceId == currentUtteranceId) {
+                                finishCurrentSpeech("Đã đọc xong mốc ${currentSpeech?.milestone}")
+                            }
+                        }
+                    }
+
+                    override fun onError(utteranceId: String?) {
+                        mainHandler.post {
+                            if (utteranceId == currentUtteranceId) {
+                                retryCurrentSpeech("TTS báo lỗi khi đọc")
+                            }
+                        }
+                    }
+                })
+                voiceState = if (speechQueue.isEmpty()) "Sẵn sàng" else "Sẵn sàng; đang chờ ${speechQueue.size} mốc"
+                publishDebugStatus()
+                drainSpeechQueue()
+            } else {
+                voiceState = "Không hỗ trợ tiếng Việt trên TTS này"
+                publishDebugStatus()
+                retryTtsInitializationIfNeeded()
+            }
+        } else {
+            isTtsReady = false
+            voiceState = "Khởi tạo TTS thất bại (mã $status)"
+            publishDebugStatus()
+            retryTtsInitializationIfNeeded()
         }
+    }
+
+    private fun retryTtsInitializationIfNeeded() {
+        if (ttsInitAttempts >= 2) return
+        mainHandler.postDelayed({
+            if (!isRunning || !isTtsReady) {
+                tts?.shutdown()
+                initializeTts()
+            }
+        }, SPEECH_RETRY_DELAY_MS)
+    }
+
+    private fun enqueueSpeech(milestone: Int) {
+        speechQueue.addLast(PendingSpeech(milestone))
+        if (isTtsReady) {
+            voiceState = "Đang xếp ${speechQueue.size} mốc chờ đọc"
+        } else {
+            voiceState = "Chờ TTS sẵn sàng; ${speechQueue.size} mốc đang đợi"
+        }
+        publishDebugStatus()
+        drainSpeechQueue()
+    }
+
+    private fun drainSpeechQueue() {
+        if (!isTtsReady || currentSpeech != null || speechQueue.isEmpty()) return
+        currentSpeech = speechQueue.removeFirst()
+        speechStarted = false
+        speakCurrentSpeech()
+    }
+
+    private fun speakCurrentSpeech() {
+        val speech = currentSpeech ?: return
+        if (!isTtsReady || tts == null) {
+            voiceState = "TTS chưa sẵn sàng; mốc ${speech.milestone} đang chờ"
+            publishDebugStatus()
+            return
+        }
+
+        val utteranceId = "btc_${speech.milestone}_${++speechSequence}"
+        currentUtteranceId = utteranceId
+        speechStarted = false
+        voiceState = "Đang gửi mốc ${speech.milestone} tới TTS"
+        publishDebugStatus()
+
+        val message = "Đã chạm mốc ${String.format(Locale.US, "%,d", speech.milestone)} đô la"
+        val result = tts?.speak(message, TextToSpeech.QUEUE_ADD, null, utteranceId)
+            ?: TextToSpeech.ERROR
+        if (result == TextToSpeech.ERROR) {
+            retryCurrentSpeech("TTS từ chối phát câu đọc")
+            return
+        }
+
+        val timeout = Runnable {
+            if (currentUtteranceId == utteranceId && !speechStarted) {
+                retryCurrentSpeech("TTS không bắt đầu đọc trong 10 giây")
+            }
+        }
+        speechTimeout = timeout
+        mainHandler.postDelayed(timeout, SPEECH_START_TIMEOUT_MS)
+    }
+
+    private fun retryCurrentSpeech(reason: String) {
+        val speech = currentSpeech ?: return
+        speechTimeout?.let(mainHandler::removeCallbacks)
+        speechTimeout = null
+        tts?.stop()
+        currentUtteranceId = null
+        speechStarted = false
+
+        if (speech.retries < MAX_SPEECH_RETRIES) {
+            currentSpeech = speech.copy(retries = speech.retries + 1)
+            voiceState = "$reason; thử đọc lại lần cuối"
+            publishDebugStatus()
+            mainHandler.postDelayed({
+                if (isRunning && isTtsReady && currentSpeech != null) speakCurrentSpeech()
+            }, SPEECH_RETRY_DELAY_MS)
+        } else {
+            finishCurrentSpeech("Không đọc được mốc ${speech.milestone}: $reason")
+        }
+    }
+
+    private fun finishCurrentSpeech(result: String) {
+        speechTimeout?.let(mainHandler::removeCallbacks)
+        speechTimeout = null
+        currentUtteranceId = null
+        currentSpeech = null
+        speechStarted = false
+        voiceState = result
+        publishDebugStatus()
+        drainSpeechQueue()
     }
 
     private fun connectWebSocket() {
@@ -270,7 +427,8 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
             lastMessage = lastMessageTime,
             lastPrice = lastMessagePrice,
             lastError = lastError,
-            retry = retryState
+            retry = retryState,
+            voice = voiceState
         )
         debugSnapshot = snapshot
         mainHandler.post { onDebugUpdated?.invoke(snapshot) }
@@ -288,15 +446,7 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
         nm.notify(NOTIF_ID_MONITOR, buildMonitorNotification("BTC Futures: $$formattedPrice"))
 
         alertEngine.processPrice(price).forEach { milestone ->
-            triggerAlert(milestone)
-        }
-    }
-
-    private fun triggerAlert(milestone: Int) {
-        val formattedMilestone = String.format(Locale.US, "%,d", milestone)
-        val message = "Đã chạm mốc $formattedMilestone đô la"
-        if (isTtsReady) {
-            tts?.speak(message, TextToSpeech.QUEUE_ADD, null, "BTC_$milestone")
+            enqueueSpeech(milestone)
         }
     }
 
@@ -326,6 +476,11 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
         serviceState = "Đã dừng"
         socketState = "Đã ngắt"
         retryState = "—"
+        speechTimeout?.let(mainHandler::removeCallbacks)
+        speechQueue.clear()
+        currentSpeech = null
+        currentUtteranceId = null
+        tts?.stop()
         val stoppedSnapshot = DebugSnapshot(
             service = serviceState,
             socket = socketState,
@@ -333,12 +488,12 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
             lastMessage = lastMessageTime,
             lastPrice = lastMessagePrice,
             lastError = lastError,
-            retry = retryState
+            retry = retryState,
+            voice = voiceState
         )
         debugSnapshot = stoppedSnapshot
         onDebugUpdated?.invoke(stoppedSnapshot)
         mainHandler.removeCallbacksAndMessages(null)
-        tts?.stop()
         tts?.shutdown()
         super.onDestroy()
     }

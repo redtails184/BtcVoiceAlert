@@ -107,7 +107,8 @@ class MainActivity : AppCompatActivity() {
             "Tin nhắn cuối",
             "Giá cuối nhận",
             "Lỗi gần nhất",
-            "Kết nối lại"
+            "Kết nối lại",
+            "Giọng đọc"
         )
         val table = TableLayout(this).apply {
             isStretchAllColumns = true
@@ -150,7 +151,8 @@ class MainActivity : AppCompatActivity() {
             status.lastMessage,
             status.lastPrice,
             status.lastError,
-            status.retry
+            status.retry,
+            status.voice
         )
         debugValues.zip(values).forEach { (view, value) -> view.text = value }
     }
