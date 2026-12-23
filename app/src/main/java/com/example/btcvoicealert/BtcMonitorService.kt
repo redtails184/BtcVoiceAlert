@@ -11,12 +11,15 @@ import android.os.IBinder
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import androidx.core.app.NotificationCompat
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -27,6 +30,7 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
     data class DebugSnapshot(
         val service: String,
         val socket: String,
+        val dataSource: String,
         val lastMessage: String,
         val lastPrice: String,
         val lastError: String,
@@ -42,20 +46,48 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
     private var webSocket: WebSocket? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isRunning = false
+    private var restRequestInFlight = false
+    private var lastWebSocketMessageAt = 0L
     private var serviceState = "Chưa chạy"
     private var socketState = "Chưa kết nối"
+    private var dataSourceState = "Chưa có dữ liệu"
     private var lastMessageTime = "Chưa nhận"
     private var lastMessagePrice = "—"
     private var lastError = "Không có"
     private var retryState = "—"
+
+    private val restFallbackRunnable = object : Runnable {
+        override fun run() {
+            if (!isRunning) return
+            val websocketIsStale = lastWebSocketMessageAt == 0L ||
+                    System.currentTimeMillis() - lastWebSocketMessageAt >= WEBSOCKET_STALE_AFTER_MS
+            if (websocketIsStale) {
+                if (lastWebSocketMessageAt == 0L && socketState == "Đã kết nối; chờ dữ liệu") {
+                    socketState = "WebSocket mở nhưng chưa có dữ liệu"
+                    retryState = "Đang dùng REST dự phòng"
+                    publishDebugStatus()
+                } else if (lastWebSocketMessageAt > 0L) {
+                    socketState = "WebSocket im lặng; dùng REST dự phòng"
+                    retryState = "Đang dùng REST dự phòng"
+                    publishDebugStatus()
+                }
+                pollRestPrice()
+            }
+            mainHandler.postDelayed(this, REST_POLL_INTERVAL_MS)
+        }
+    }
 
     companion object {
         const val CHANNEL_MONITOR = "btc_monitor_channel"
         const val CHANNEL_ALERT = "btc_alert_channel"
         const val NOTIF_ID_MONITOR = 1
         private const val RECONNECT_DELAY_MS = 5000L
+        private const val REST_POLL_INTERVAL_MS = 5000L
+        private const val WEBSOCKET_STALE_AFTER_MS = 7000L
         private const val BINANCE_FUTURES_LAST_PRICE_URL =
             "wss://fstream.binance.com/ws/btcusdt@miniTicker"
+        private const val BINANCE_FUTURES_REST_PRICE_URL =
+            "https://fapi.binance.com/fapi/v1/ticker/price?symbol=BTCUSDT"
 
         var currentPriceText: String = "Đang kết nối..."
         var onPriceUpdated: ((String) -> Unit)? = null
@@ -63,6 +95,7 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
         var debugSnapshot = DebugSnapshot(
             service = "Chưa chạy",
             socket = "Chưa kết nối",
+            dataSource = "Chưa có dữ liệu",
             lastMessage = "Chưa nhận",
             lastPrice = "—",
             lastError = "Không có",
@@ -87,6 +120,7 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
             )
             publishDebugStatus()
             connectWebSocket()
+            mainHandler.postDelayed(restFallbackRunnable, REST_POLL_INTERVAL_MS)
         }
         return START_STICKY
     }
@@ -102,7 +136,6 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
     private fun connectWebSocket() {
         if (!isRunning) return
         socketState = "Đang kết nối"
-        retryState = "—"
         publishDebugStatus()
 
         val request = Request.Builder()
@@ -113,7 +146,6 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (!isRunning) return
                 socketState = "Đã kết nối; chờ dữ liệu"
-                lastError = "Không có"
                 publishDebugStatus()
             }
 
@@ -121,15 +153,17 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
                 try {
                     val json = JSONObject(text)
                     val lastPrice = json.getString("c").toDouble()
-                    lastMessageTime = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-                    lastMessagePrice = String.format(Locale.US, "$%,.1f", lastPrice)
+                    lastWebSocketMessageAt = System.currentTimeMillis()
+                    lastMessageTime = currentTimeText()
+                    lastMessagePrice = formatPrice(lastPrice)
                     socketState = "Đang nhận dữ liệu"
+                    dataSourceState = "WebSocket Binance Futures"
                     lastError = "Không có"
                     retryState = "—"
                     publishDebugStatus()
                     handleNewPrice(lastPrice)
                 } catch (e: Exception) {
-                    lastError = "Lỗi xử lý dữ liệu: ${e.message ?: e.javaClass.simpleName}"
+                    lastError = "Lỗi xử lý WebSocket: ${e.message ?: e.javaClass.simpleName}"
                     publishDebugStatus()
                 }
             }
@@ -149,21 +183,91 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
         if (!isRunning) return
         socketState = "Mất kết nối"
         lastError = error
-        retryState = "Thử lại sau 5 giây"
+        retryState = "Thử lại WebSocket sau 5 giây"
         publishDebugStatus()
         mainHandler.postDelayed({
-            if (isRunning) {
-                retryState = "Đang thử lại"
-                publishDebugStatus()
-                connectWebSocket()
-            }
+            if (isRunning) connectWebSocket()
         }, RECONNECT_DELAY_MS)
     }
+
+    private fun pollRestPrice() {
+        if (!isRunning || restRequestInFlight) return
+        restRequestInFlight = true
+        val request = Request.Builder()
+            .url(BINANCE_FUTURES_REST_PRICE_URL)
+            .build()
+
+        client.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post {
+                    restRequestInFlight = false
+                    if (!isRunning) return@post
+                    lastError = "REST Binance Futures: ${e.message ?: e.javaClass.simpleName}"
+                    retryState = "REST thử lại sau 5 giây"
+                    publishDebugStatus()
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val price = try {
+                    response.use {
+                        if (!it.isSuccessful) throw IOException("HTTP ${it.code}")
+                        val body = it.body?.string() ?: throw IOException("Phản hồi rỗng")
+                        val value = JSONObject(body).getString("price").toDouble()
+                        if (value <= 0.0 || !value.isFinite()) {
+                            throw IOException("Giá trả về không hợp lệ")
+                        }
+                        value
+                    }
+                } catch (e: Exception) {
+                    mainHandler.post {
+                        restRequestInFlight = false
+                        if (!isRunning) return@post
+                        lastError = "REST Binance Futures: ${e.message ?: e.javaClass.simpleName}"
+                        retryState = "REST thử lại sau 5 giây"
+                        publishDebugStatus()
+                    }
+                    return
+                }
+
+                mainHandler.post {
+                    restRequestInFlight = false
+                    if (!isRunning) return@post
+                    if (lastWebSocketMessageAt == 0L ||
+                        System.currentTimeMillis() - lastWebSocketMessageAt >= WEBSOCKET_STALE_AFTER_MS
+                    ) {
+                        lastMessageTime = currentTimeText()
+                        lastMessagePrice = formatPrice(price)
+                        dataSourceState = "REST Binance Futures (dự phòng)"
+                        if (lastWebSocketMessageAt == 0L) {
+                            if (socketState == "Đã kết nối; chờ dữ liệu") {
+                                socketState = "WebSocket mở nhưng không có dữ liệu"
+                            }
+                            if (lastError == "Không có") {
+                                lastError = "WebSocket chưa gửi dữ liệu; đang dùng REST"
+                            }
+                        } else {
+                            socketState = "WebSocket im lặng; REST đang cập nhật"
+                        }
+                        retryState = "REST cập nhật mỗi 5 giây"
+                        publishDebugStatus()
+                        handleNewPrice(price)
+                    }
+                }
+            }
+        })
+    }
+
+    private fun currentTimeText(): String =
+        SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+
+    private fun formatPrice(price: Double): String = String.format(Locale.US, "$%,.1f", price)
 
     private fun publishDebugStatus() {
         val snapshot = DebugSnapshot(
             service = serviceState,
             socket = socketState,
+            dataSource = dataSourceState,
             lastMessage = lastMessageTime,
             lastPrice = lastMessagePrice,
             lastError = lastError,
@@ -242,6 +346,7 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
         val stoppedSnapshot = DebugSnapshot(
             service = serviceState,
             socket = socketState,
+            dataSource = dataSourceState,
             lastMessage = lastMessageTime,
             lastPrice = lastMessagePrice,
             lastError = lastError,

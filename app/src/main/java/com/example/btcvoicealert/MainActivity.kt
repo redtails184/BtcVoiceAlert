@@ -101,17 +101,18 @@ class MainActivity : AppCompatActivity() {
         panel.addView(heading)
 
         val fields = listOf(
-            "Dịch vụ" to "service",
-            "WebSocket" to "socket",
-            "Tin nhắn cuối" to "message",
-            "Giá cuối nhận" to "price",
-            "Lỗi gần nhất" to "error",
-            "Kết nối lại" to "retry"
+            "Dịch vụ",
+            "WebSocket",
+            "Nguồn giá",
+            "Tin nhắn cuối",
+            "Giá cuối nhận",
+            "Lỗi gần nhất",
+            "Kết nối lại"
         )
         val table = TableLayout(this).apply {
             isStretchAllColumns = true
         }
-        debugValues = fields.map { (label, _) ->
+        debugValues = fields.map { label ->
             val row = TableRow(this)
             val labelView = TextView(this).apply {
                 text = label
@@ -145,6 +146,7 @@ class MainActivity : AppCompatActivity() {
         val values = listOf(
             status.service,
             status.socket,
+            status.dataSource,
             status.lastMessage,
             status.lastPrice,
             status.lastError,

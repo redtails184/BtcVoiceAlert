@@ -1,6 +1,6 @@
 # BTC Voice Alert
 
-Ứng dụng Android theo dõi BTCUSDT trên Binance Futures USD-M qua WebSocket (`@miniTicker`, Last Price), thông báo và đọc tiếng Việt khi giá đạt các mốc 100 USD. Có vùng đệm hysteresis và cooldown để hạn chế lặp cảnh báo.
+Ứng dụng Android theo dõi BTCUSDT Perpetual trên Binance Futures USD-M. WebSocket `@miniTicker` được ưu tiên; nếu stream không có dữ liệu hoặc bị gián đoạn, app tự động lấy Last Price qua Binance Futures REST API mỗi 5 giây.
 
 ## Tải APK
 
@@ -16,6 +16,6 @@ gradle assembleDebug
 
 APK được tạo tại `app/build/outputs/apk/debug/app-debug.apk`.
 
-## Sử dụng
+## Sử dụng và chẩn đoán
 
-Cài APK, mở ứng dụng, cấp quyền thông báo nếu được hỏi, rồi chọn **Bắt đầu theo dõi & đọc giá**. Chọn **Dừng theo dõi** để dừng dịch vụ. Tùy chỉnh quyền chạy nền trong cài đặt pin của điện thoại nếu hệ điều hành giới hạn ứng dụng.
+Cài APK, mở ứng dụng, cấp quyền thông báo nếu được hỏi, rồi chọn **Bắt đầu theo dõi & đọc giá**. Bảng **Chẩn đoán kết nối** hiển thị trạng thái WebSocket, nguồn giá hiện dùng, thời điểm/cặp giá nhận gần nhất và lỗi gần nhất. Chọn **Dừng theo dõi** để dừng dịch vụ. Tùy chỉnh quyền chạy nền trong cài đặt pin của điện thoại nếu hệ điều hành giới hạn ứng dụng.
