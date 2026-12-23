@@ -79,7 +79,6 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
 
     companion object {
         const val CHANNEL_MONITOR = "btc_monitor_channel"
-        const val CHANNEL_ALERT = "btc_alert_channel"
         const val NOTIF_ID_MONITOR = 1
         private const val RECONNECT_DELAY_MS = 5000L
         private const val REST_POLL_INTERVAL_MS = 5000L
@@ -296,21 +295,10 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
 
     private fun triggerAlert(milestone: Int) {
         val formattedMilestone = String.format(Locale.US, "%,d", milestone)
-        val message = "Bitcoin đã chạm mốc $formattedMilestone đô la"
-
+        val message = "Đã chạm mốc $formattedMilestone đô la"
         if (isTtsReady) {
             tts?.speak(message, TextToSpeech.QUEUE_FLUSH, null, "BTC_$milestone")
         }
-
-        val nm = getSystemService(NotificationManager::class.java)
-        val alertNotif = NotificationCompat.Builder(this, CHANNEL_ALERT)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("BTC Futures Chạm $$formattedMilestone")
-            .setContentText(message)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setAutoCancel(true)
-            .build()
-        nm.notify(milestone, alertNotif)
     }
 
     private fun buildMonitorNotification(text: String): Notification {
@@ -329,11 +317,7 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
             val monitorChannel = NotificationChannel(
                 CHANNEL_MONITOR, "Trạng thái theo dõi BTC", NotificationManager.IMPORTANCE_LOW
             )
-            val alertChannel = NotificationChannel(
-                CHANNEL_ALERT, "Cảnh báo mốc giá BTC", NotificationManager.IMPORTANCE_HIGH
-            )
             nm.createNotificationChannel(monitorChannel)
-            nm.createNotificationChannel(alertChannel)
         }
     }
 
