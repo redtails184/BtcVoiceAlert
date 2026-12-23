@@ -287,8 +287,7 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
         val nm = getSystemService(NotificationManager::class.java)
         nm.notify(NOTIF_ID_MONITOR, buildMonitorNotification("BTC Futures: $$formattedPrice"))
 
-        val milestone = alertEngine.processPrice(price)
-        if (milestone != null) {
+        alertEngine.processPrice(price).forEach { milestone ->
             triggerAlert(milestone)
         }
     }
@@ -297,7 +296,7 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
         val formattedMilestone = String.format(Locale.US, "%,d", milestone)
         val message = "Đã chạm mốc $formattedMilestone đô la"
         if (isTtsReady) {
-            tts?.speak(message, TextToSpeech.QUEUE_FLUSH, null, "BTC_$milestone")
+            tts?.speak(message, TextToSpeech.QUEUE_ADD, null, "BTC_$milestone")
         }
     }
 

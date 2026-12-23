@@ -1,51 +1,49 @@
 package com.example.btcvoicealert
 
-import kotlin.math.abs
-
 class PriceAlertEngine(
-    private val stepUsd: Double = 100.0,                 // Bước giá tròn trăm ($100)
-    private val hysteresisBuffer: Double = 15.0,         // Vùng đệm chống nhiễu biên ($15)
-    private val sameLevelCooldownMs: Long = 5 * 60 * 1000L, // 5 phút không đọc lại cùng 1 mốc
-    private val globalCooldownMs: Long = 10 * 1000L      // Tối thiểu 10 giây giữa 2 lần đọc
+    private val stepUsd: Int = 100
 ) {
-    private var lastAnnouncedLevel: Int? = null
-    private var lastAnnouncedTime: Long = 0L
-    private val levelHistory = mutableMapOf<Int, Long>()
+    private var currentBandLower: Int? = null
+    private var previousPrice: Double? = null
+    private var lastAnnouncedMilestone: Int? = null
 
-    fun processPrice(price: Double, nowMs: Long = System.currentTimeMillis()): Int? {
-        val currentLevel = (price / stepUsd).toInt()
-        val exactMilestone = currentLevel * stepUsd.toInt()
+    init {
+        require(stepUsd > 0) { "stepUsd must be positive" }
+    }
 
-        // Lần đầu tiên nhận giá: ghi nhận mốc hiện tại, không đọc ngay tránh giật mình
-        if (lastAnnouncedLevel == null) {
-            lastAnnouncedLevel = currentLevel
-            return null
+    fun processPrice(price: Double): List<Int> {
+        if (!price.isFinite() || price <= 0.0) return emptyList()
+
+        val previous = previousPrice
+        var bandLower = currentBandLower
+        if (previous == null || bandLower == null) {
+            currentBandLower = (price / stepUsd).toInt() * stepUsd
+            previousPrice = price
+            return emptyList()
         }
 
-        // 1. Chặn spam toàn cục
-        if (nowMs - lastAnnouncedTime < globalCooldownMs) return null
+        val alerts = mutableListOf<Int>()
+        when {
+            price < previous -> {
+                while (price <= bandLower.toDouble()) {
+                    val milestone = bandLower
+                    bandLower -= stepUsd
+                    if (milestone != lastAnnouncedMilestone) {
+                        alerts.add(milestone)
+                        lastAnnouncedMilestone = milestone
+                    }
+                }
+            }
 
-        // 2. Bỏ qua nếu vẫn nằm trong cùng mốc $100 cũ
-        if (currentLevel == lastAnnouncedLevel) return null
-
-        // 3. Kiểm tra vùng đệm Hysteresis (chống giật quanh mốc tròn trăm)
-        val distanceFromMilestone = abs(price - exactMilestone)
-        val levelDiff = abs(currentLevel - lastAnnouncedLevel!!)
-        if (levelDiff == 1 && distanceFromMilestone < hysteresisBuffer) {
-            return null
+            price > previous -> {
+                while (price >= bandLower + stepUsd) {
+                    bandLower += stepUsd
+                }
+            }
         }
 
-        // 4. Kiểm tra lịch sử mốc này có vừa được đọc chưa
-        val lastTimeThisLevel = levelHistory[currentLevel] ?: 0L
-        if (nowMs - lastTimeThisLevel < sameLevelCooldownMs) {
-            return null
-        }
-
-        // Đạt toàn bộ điều kiện -> Lưu trạng thái và trả về mốc cần đọc
-        lastAnnouncedLevel = currentLevel
-        lastAnnouncedTime = nowMs
-        levelHistory[currentLevel] = nowMs
-
-        return exactMilestone
+        currentBandLower = bandLower
+        previousPrice = price
+        return alerts
     }
 }
