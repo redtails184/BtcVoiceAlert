@@ -21,6 +21,8 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var tvPrice: TextView
     private lateinit var debugValues: List<TextView>
+    private lateinit var btnHourlyAnnouncement: Button
+    private var hourlyAnnouncementsEnabled = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -34,6 +36,10 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         }
+
+        hourlyAnnouncementsEnabled = getSharedPreferences(
+            BtcMonitorService.PREFERENCES_NAME, MODE_PRIVATE
+        ).getBoolean(BtcMonitorService.PREFERENCE_HOURLY_ANNOUNCEMENTS, false)
 
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -67,10 +73,24 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        btnHourlyAnnouncement = Button(this).apply {
+            updateHourlyAnnouncementButton()
+            setOnClickListener {
+                hourlyAnnouncementsEnabled = !hourlyAnnouncementsEnabled
+                getSharedPreferences(BtcMonitorService.PREFERENCES_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(BtcMonitorService.PREFERENCE_HOURLY_ANNOUNCEMENTS, hourlyAnnouncementsEnabled)
+                    .apply()
+                updateHourlyAnnouncementButton()
+                BtcMonitorService.onHourlyAnnouncementsChanged?.invoke(hourlyAnnouncementsEnabled)
+            }
+        }
+
         layout.addView(tvSubtitle)
         layout.addView(tvPrice)
         layout.addView(btnStart)
         layout.addView(btnStop)
+        layout.addView(btnHourlyAnnouncement)
         layout.addView(createDebugPanel())
         setContentView(layout)
 
@@ -78,7 +98,19 @@ class MainActivity : AppCompatActivity() {
             tvPrice.text = priceText
         }
         BtcMonitorService.onDebugUpdated = ::renderDebugStatus
+        BtcMonitorService.onHourlyAnnouncementsChanged = { enabled ->
+            hourlyAnnouncementsEnabled = enabled
+            updateHourlyAnnouncementButton()
+        }
         renderDebugStatus(BtcMonitorService.debugSnapshot)
+    }
+
+    private fun updateHourlyAnnouncementButton() {
+        btnHourlyAnnouncement.text = if (hourlyAnnouncementsEnabled) {
+            "Tắt thông báo giờ tròn"
+        } else {
+            "Bật thông báo giờ tròn"
+        }
     }
 
     private fun createDebugPanel(): LinearLayout {
@@ -160,6 +192,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         BtcMonitorService.onPriceUpdated = null
         BtcMonitorService.onDebugUpdated = null
+        BtcMonitorService.onHourlyAnnouncementsChanged = null
         super.onDestroy()
     }
 }

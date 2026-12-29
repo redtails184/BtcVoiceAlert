@@ -23,6 +23,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -40,7 +41,11 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
         val voice: String
     )
 
-    private data class PendingSpeech(val milestone: Int, val retries: Int = 0)
+    private data class PendingSpeech(
+        val message: String,
+        val label: String,
+        val retries: Int = 0
+    )
 
     private var tts: TextToSpeech? = null
     private var isTtsReady = false
@@ -52,6 +57,8 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
     private var speechSequence = 0L
     private var speechTimeout: Runnable? = null
     private var voiceState = "Đang khởi tạo bộ đọc"
+    private var hourlyAnnouncementsEnabled = false
+    private var lastHourlyAnnouncementKey: String? = null
     private val alertEngine = PriceAlertEngine()
     private val client = OkHttpClient.Builder()
         .pingInterval(15, TimeUnit.SECONDS)
@@ -68,6 +75,30 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
     private var lastMessagePrice = "—"
     private var lastError = "Không có"
     private var retryState = "—"
+
+    private val hourlyAnnouncementRunnable = object : Runnable {
+        override fun run() {
+            if (!isRunning || !hourlyAnnouncementsEnabled) return
+
+            val now = Calendar.getInstance()
+            if (now.get(Calendar.MINUTE) == 0) {
+                val hourKey = String.format(
+                    Locale.US,
+                    "%04d-%03d-%02d-%02d",
+                    now.get(Calendar.YEAR),
+                    now.get(Calendar.DAY_OF_YEAR),
+                    now.get(Calendar.HOUR_OF_DAY),
+                    now.get(Calendar.ERA)
+                )
+                if (hourKey != lastHourlyAnnouncementKey) {
+                    lastHourlyAnnouncementKey = hourKey
+                    val hour = now.get(Calendar.HOUR_OF_DAY)
+                    enqueueSpeech("Bây giờ là $hour giờ", "giờ tròn $hour giờ")
+                }
+            }
+            scheduleNextHourlyCheck()
+        }
+    }
 
     private val restFallbackRunnable = object : Runnable {
         override fun run() {
@@ -91,6 +122,8 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
     }
 
     companion object {
+        const val PREFERENCES_NAME = "btc_voice_alert_preferences"
+        const val PREFERENCE_HOURLY_ANNOUNCEMENTS = "hourly_announcements_enabled"
         const val CHANNEL_MONITOR = "btc_monitor_channel"
         const val NOTIF_ID_MONITOR = 1
         private const val RECONNECT_DELAY_MS = 5000L
@@ -99,6 +132,7 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
         private const val SPEECH_START_TIMEOUT_MS = 10000L
         private const val SPEECH_RETRY_DELAY_MS = 1000L
         private const val MAX_SPEECH_RETRIES = 1
+        private const val HOURLY_CHECK_INTERVAL_MS = 15000L
         private const val BINANCE_FUTURES_LAST_PRICE_URL =
             "wss://fstream.binance.com/ws/btcusdt@miniTicker"
         private const val BINANCE_FUTURES_REST_PRICE_URL =
@@ -106,6 +140,7 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
 
         var currentPriceText: String = "Đang kết nối..."
         var onPriceUpdated: ((String) -> Unit)? = null
+        var onHourlyAnnouncementsChanged: ((Boolean) -> Unit)? = null
         @Volatile
         var debugSnapshot = DebugSnapshot(
             service = "Chưa chạy",
@@ -123,6 +158,9 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
+        hourlyAnnouncementsEnabled = getSharedPreferences(PREFERENCES_NAME, MODE_PRIVATE)
+            .getBoolean(PREFERENCE_HOURLY_ANNOUNCEMENTS, false)
+        onHourlyAnnouncementsChanged = ::setHourlyAnnouncementsEnabled
         initializeTts()
     }
 
@@ -144,8 +182,33 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
             publishDebugStatus()
             connectWebSocket()
             mainHandler.postDelayed(restFallbackRunnable, REST_POLL_INTERVAL_MS)
+            scheduleNextHourlyCheck()
         }
         return START_STICKY
+    }
+
+    private fun setHourlyAnnouncementsEnabled(enabled: Boolean) {
+        hourlyAnnouncementsEnabled = enabled
+        mainHandler.removeCallbacks(hourlyAnnouncementRunnable)
+        if (enabled && isRunning) {
+            scheduleNextHourlyCheck()
+        }
+    }
+
+    private fun scheduleNextHourlyCheck() {
+        mainHandler.removeCallbacks(hourlyAnnouncementRunnable)
+        if (!isRunning || !hourlyAnnouncementsEnabled) return
+
+        val now = Calendar.getInstance()
+        val nextHour = (now.clone() as Calendar).apply {
+            add(Calendar.HOUR_OF_DAY, 1)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val millisUntilNextHour = (nextHour.timeInMillis - now.timeInMillis)
+            .coerceAtLeast(HOURLY_CHECK_INTERVAL_MS)
+        mainHandler.postDelayed(hourlyAnnouncementRunnable, millisUntilNextHour)
     }
 
     override fun onInit(status: Int) {
@@ -162,7 +225,7 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
                             speechStarted = true
                             speechTimeout?.let(mainHandler::removeCallbacks)
                             speechTimeout = null
-                            voiceState = "Đang đọc mốc ${currentSpeech?.milestone}"
+                            voiceState = "Đang đọc ${currentSpeech?.label}"
                             publishDebugStatus()
                         }
                     }
@@ -170,7 +233,7 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
                     override fun onDone(utteranceId: String?) {
                         mainHandler.post {
                             if (utteranceId == currentUtteranceId) {
-                                finishCurrentSpeech("Đã đọc xong mốc ${currentSpeech?.milestone}")
+                                finishCurrentSpeech("Đã đọc xong ${currentSpeech?.label}")
                             }
                         }
                     }
@@ -183,7 +246,7 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
                         }
                     }
                 })
-                voiceState = if (speechQueue.isEmpty()) "Sẵn sàng" else "Sẵn sàng; đang chờ ${speechQueue.size} mốc"
+                voiceState = if (speechQueue.isEmpty()) "Sẵn sàng" else "Sẵn sàng; đang chờ ${speechQueue.size} câu"
                 publishDebugStatus()
                 drainSpeechQueue()
             } else {
@@ -209,12 +272,12 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
         }, SPEECH_RETRY_DELAY_MS)
     }
 
-    private fun enqueueSpeech(milestone: Int) {
-        speechQueue.addLast(PendingSpeech(milestone))
+    private fun enqueueSpeech(message: String, label: String) {
+        speechQueue.addLast(PendingSpeech(message, label))
         if (isTtsReady) {
-            voiceState = "Đang xếp ${speechQueue.size} mốc chờ đọc"
+            voiceState = "Đang xếp ${speechQueue.size} câu chờ đọc"
         } else {
-            voiceState = "Chờ TTS sẵn sàng; ${speechQueue.size} mốc đang đợi"
+            voiceState = "Chờ TTS sẵn sàng; ${speechQueue.size} câu đang đợi"
         }
         publishDebugStatus()
         drainSpeechQueue()
@@ -230,19 +293,18 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
     private fun speakCurrentSpeech() {
         val speech = currentSpeech ?: return
         if (!isTtsReady || tts == null) {
-            voiceState = "TTS chưa sẵn sàng; mốc ${speech.milestone} đang chờ"
+            voiceState = "TTS chưa sẵn sàng; ${speech.label} đang chờ"
             publishDebugStatus()
             return
         }
 
-        val utteranceId = "btc_${speech.milestone}_${++speechSequence}"
+        val utteranceId = "btc_${++speechSequence}"
         currentUtteranceId = utteranceId
         speechStarted = false
-        voiceState = "Đang gửi mốc ${speech.milestone} tới TTS"
+        voiceState = "Đang gửi ${speech.label} tới TTS"
         publishDebugStatus()
 
-        val message = "Đã chạm mốc ${String.format(Locale.US, "%,d", speech.milestone)} đô la"
-        val result = tts?.speak(message, TextToSpeech.QUEUE_ADD, null, utteranceId)
+        val result = tts?.speak(speech.message, TextToSpeech.QUEUE_ADD, null, utteranceId)
             ?: TextToSpeech.ERROR
         if (result == TextToSpeech.ERROR) {
             retryCurrentSpeech("TTS từ chối phát câu đọc")
@@ -274,7 +336,7 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
                 if (isRunning && isTtsReady && currentSpeech != null) speakCurrentSpeech()
             }, SPEECH_RETRY_DELAY_MS)
         } else {
-            finishCurrentSpeech("Không đọc được mốc ${speech.milestone}: $reason")
+            finishCurrentSpeech("Không đọc được ${speech.label}: $reason")
         }
     }
 
@@ -446,7 +508,10 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
         nm.notify(NOTIF_ID_MONITOR, buildMonitorNotification("BTC Futures: $$formattedPrice"))
 
         alertEngine.processPrice(price).forEach { milestone ->
-            enqueueSpeech(milestone)
+            enqueueSpeech(
+                "Đã chạm mốc ${String.format(Locale.US, "%,d", milestone)} đô la",
+                "mốc $milestone"
+            )
         }
     }
 
@@ -472,6 +537,8 @@ class BtcMonitorService : Service(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         isRunning = false
+        onHourlyAnnouncementsChanged = null
+        mainHandler.removeCallbacks(hourlyAnnouncementRunnable)
         webSocket?.close(1000, "Service stopped")
         serviceState = "Đã dừng"
         socketState = "Đã ngắt"
