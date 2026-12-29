@@ -98,10 +98,6 @@ class MainActivity : AppCompatActivity() {
             tvPrice.text = priceText
         }
         BtcMonitorService.onDebugUpdated = ::renderDebugStatus
-        BtcMonitorService.onHourlyAnnouncementsChanged = { enabled ->
-            hourlyAnnouncementsEnabled = enabled
-            updateHourlyAnnouncementButton()
-        }
         renderDebugStatus(BtcMonitorService.debugSnapshot)
     }
 
@@ -192,7 +188,6 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         BtcMonitorService.onPriceUpdated = null
         BtcMonitorService.onDebugUpdated = null
-        BtcMonitorService.onHourlyAnnouncementsChanged = null
         super.onDestroy()
     }
 }
