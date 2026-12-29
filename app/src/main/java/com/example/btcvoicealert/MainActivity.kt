@@ -74,7 +74,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnHourlyAnnouncement = Button(this).apply {
-            updateHourlyAnnouncementButton()
+            text = if (hourlyAnnouncementsEnabled) {
+                "Tắt thông báo giờ tròn"
+            } else {
+                "Bật thông báo giờ tròn"
+            }
             setOnClickListener {
                 hourlyAnnouncementsEnabled = !hourlyAnnouncementsEnabled
                 getSharedPreferences(BtcMonitorService.PREFERENCES_NAME, MODE_PRIVATE)
